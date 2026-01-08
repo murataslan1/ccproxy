@@ -43,9 +43,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+import sys
 import yaml
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from rich.console import Console
+from rich.panel import Panel
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +203,7 @@ class CCProxyConfig(BaseSettings):
     model_config = SettingsConfigDict(
         case_sensitive=False,
         extra="ignore",
+        validate_assignment=True,
     )
 
     # Core settings
@@ -486,83 +490,126 @@ class CCProxyConfig(BaseSettings):
         Raises:
             RuntimeError: If credentials shell command fails during startup
         """
-        instance = cls(ccproxy_config_path=yaml_path, **kwargs)
+        instance = cls(**kwargs)
 
         # Load YAML if it exists
         if yaml_path.exists():
-            with yaml_path.open() as f:
-                data = yaml.safe_load(f) or {}
+            try:
+                with yaml_path.open() as f:
+                    data = yaml.safe_load(f) or {}
 
-                # Get ccproxy section
-                ccproxy_data = data.get("ccproxy", {})
+                    # Get ccproxy section
+                    ccproxy_data = data.get("ccproxy", {})
 
-                # Apply basic settings
-                if "debug" in ccproxy_data:
-                    instance.debug = ccproxy_data["debug"]
-                if "metrics_enabled" in ccproxy_data:
-                    instance.metrics_enabled = ccproxy_data["metrics_enabled"]
-                if "default_model_passthrough" in ccproxy_data:
-                    instance.default_model_passthrough = ccproxy_data["default_model_passthrough"]
-                if "oat_sources" in ccproxy_data:
-                    instance.oat_sources = ccproxy_data["oat_sources"]
-                if "oauth_ttl" in ccproxy_data:
-                    instance.oauth_ttl = ccproxy_data["oauth_ttl"]
-                if "oauth_refresh_buffer" in ccproxy_data:
-                    instance.oauth_refresh_buffer = ccproxy_data["oauth_refresh_buffer"]
-                if "mitm" in ccproxy_data:
-                    mitm_data = ccproxy_data["mitm"]
-                    # Propagate top-level debug flag if not explicitly set in mitm config
-                    if "debug" not in mitm_data and instance.debug:
-                        mitm_data = {**mitm_data, "debug": instance.debug}
-                    instance.mitm = MitmConfig(**mitm_data)
+                    # Apply basic settings
+                    if "debug" in ccproxy_data:
+                        instance.debug = ccproxy_data["debug"]
+                    if "metrics_enabled" in ccproxy_data:
+                        instance.metrics_enabled = ccproxy_data["metrics_enabled"]
+                    if "default_model_passthrough" in ccproxy_data:
+                        instance.default_model_passthrough = ccproxy_data["default_model_passthrough"]
+                    if "oat_sources" in ccproxy_data:
+                        instance.oat_sources = ccproxy_data["oat_sources"]
+                    if "oauth_ttl" in ccproxy_data:
+                        instance.oauth_ttl = ccproxy_data["oauth_ttl"]
+                    if "oauth_refresh_buffer" in ccproxy_data:
+                        instance.oauth_refresh_buffer = ccproxy_data["oauth_refresh_buffer"]
+                    if "mitm" in ccproxy_data:
+                        mitm_data = ccproxy_data["mitm"]
+                        # Propagate top-level debug flag if not explicitly set in mitm config
+                        if "debug" not in mitm_data and instance.debug:
+                            mitm_data = {**mitm_data, "debug": instance.debug}
+                        instance.mitm = MitmConfig(**mitm_data)
 
-                # Load statusline configuration
-                if "statusline" in ccproxy_data:
-                    statusline_data = ccproxy_data["statusline"]
-                    if isinstance(statusline_data, dict):
-                        instance.statusline = StatuslineConfig(**statusline_data)
-                    else:
-                        logger.warning(f"Invalid statusline config format: {type(statusline_data)}")
+                    # Load statusline configuration
+                    if "statusline" in ccproxy_data:
+                        statusline_data = ccproxy_data["statusline"]
+                        if isinstance(statusline_data, dict):
+                            instance.statusline = StatuslineConfig(**statusline_data)
+                        else:
+                            logger.warning(f"Invalid statusline config format: {type(statusline_data)}")
 
-                # Backwards compatibility: migrate deprecated 'credentials' field
-                if "credentials" in ccproxy_data:
-                    logger.error(
-                        "DEPRECATED: The 'credentials' field is deprecated and will be removed in a future version. "
-                        "Please migrate to 'oat_sources' in your ccproxy.yaml configuration. "
-                        "Example:\n"
-                        "  oat_sources:\n"
-                        "    anthropic: \"jq -r '.claudeAiOauth.accessToken' ~/.claude/.credentials.json\"\n"
-                        "The deprecated 'credentials' field has been automatically migrated to "
-                        "oat_sources['anthropic'] for this session."
-                    )
-                    # Migrate credentials to oat_sources for anthropic provider
-                    if "anthropic" not in instance.oat_sources:
-                        instance.oat_sources["anthropic"] = ccproxy_data["credentials"]
-                    else:
-                        logger.warning(
-                            "Both 'credentials' and 'oat_sources[\"anthropic\"]' are configured. "
-                            "Using 'oat_sources[\"anthropic\"]' and ignoring deprecated 'credentials' field."
+                    # Backwards compatibility: migrate deprecated 'credentials' field
+                    if "credentials" in ccproxy_data:
+                        logger.error(
+                            "DEPRECATED: The 'credentials' field is deprecated and will be removed in a future version. "
+                            "Please migrate to 'oat_sources' in your ccproxy.yaml configuration. "
+                            "Example:\n"
+                            "  oat_sources:\n"
+                            "    anthropic: \"jq -r '.claudeAiOauth.accessToken' ~/.claude/.credentials.json\"\n"
+                            "The deprecated 'credentials' field has been automatically migrated to "
+                            "oat_sources['anthropic'] for this session."
                         )
+                        # Migrate credentials to oat_sources for anthropic provider
+                        if "anthropic" not in instance.oat_sources:
+                            instance.oat_sources["anthropic"] = ccproxy_data["credentials"]
+                        else:
+                            logger.warning(
+                                "Both 'credentials' and 'oat_sources[\"anthropic\"]' are configured. "
+                                "Using 'oat_sources[\"anthropic\"]' and ignoring deprecated 'credentials' field."
+                            )
 
-                # Load hooks
-                hooks_data = ccproxy_data.get("hooks", [])
-                if hooks_data:
-                    instance.hooks = hooks_data
+                    # Load hooks
+                    hooks_data = ccproxy_data.get("hooks", [])
+                    if hooks_data:
+                        instance.hooks = hooks_data
 
-                # Load rules
-                rules_data = ccproxy_data.get("rules", [])
-                instance.rules = []
-                for rule_data in rules_data:
-                    if isinstance(rule_data, dict):
-                        name = rule_data.get("name", "")
-                        rule_path = rule_data.get("rule", "")
-                        params = rule_data.get("params", [])
-                        if name and rule_path:
-                            rule_config = RuleConfig(name, rule_path, params)
-                            instance.rules.append(rule_config)
+                    # Load rules
+                    rules_data = ccproxy_data.get("rules", [])
+                    instance.rules = []
+                    for rule_data in rules_data:
+                        if isinstance(rule_data, dict):
+                            name = rule_data.get("name", "")
+                            rule_path = rule_data.get("rule", "")
+                            params = rule_data.get("params", [])
+                            if name and rule_path:
+                                rule_config = RuleConfig(name, rule_path, params)
+                                instance.rules.append(rule_config)
+
+            except yaml.YAMLError as e:
+                console = Console(stderr=True)
+                console.print(
+                    Panel(
+                        f"[bold red]Configuration Syntax Error[/bold red]\n\n"
+                        f"Failed to parse [yellow]{yaml_path}[/yellow]:\n{e}",
+                        title="CCProxy Configuration Error",
+                        border_style="red",
+                    )
+                )
+                sys.exit(1)
+            except ValidationError as e:
+                console = Console(stderr=True)
+                error_messages = []
+                for error in e.errors():
+                    loc = " -> ".join(str(l) for l in error["loc"])
+                    msg = error["msg"]
+                    error_messages.append(f"- [bold]{loc}[/bold]: {msg}")
+                
+                console.print(
+                    Panel(
+                        "[bold red]Configuration Validation Error[/bold red]\n\n"
+                        f"Invalid configuration in [yellow]{yaml_path}[/yellow]:\n"
+                        + "\n".join(error_messages),
+                        title="CCProxy Configuration Error",
+                        border_style="red",
+                    )
+                )
+                sys.exit(1)
 
         # Load credentials at startup (raises RuntimeError if fails)
-        instance._load_credentials()
+        try:
+            instance._load_credentials()
+        except Exception as e:
+            # Also catch errors during credential loading (e.g. command failure)
+            console = Console(stderr=True)
+            console.print(
+                Panel(
+                    f"[bold red]Credential Loading Error[/bold red]\n\n{e}",
+                    title="CCProxy Configuration Error",
+                    border_style="red",
+                )
+            )
+            sys.exit(1)
 
         return instance
 
